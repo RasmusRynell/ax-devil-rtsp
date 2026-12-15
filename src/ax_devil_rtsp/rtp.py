@@ -7,24 +7,18 @@ import logging
 import struct
 from typing import Callable, NamedTuple
 
+from ax_devil_rtsp.clock import CaptureTime, VideoClock, ntp_to_unix_ns
+
 logger = logging.getLogger(__name__)
 
 START_CODE = b"\x00\x00\x00\x01"
 AXIS_TIMESTAMP_EXTENSION = 0xABAC
-_NTP_UNIX_OFFSET = 2_208_988_800
-_unpack_header = struct.Struct("!BBHI").unpack_from
+_unpack_header = struct.Struct("!BBHII").unpack_from
 _unpack_extension = struct.Struct("!HH").unpack_from
 _unpack_ntp = struct.Struct("!II").unpack_from
 
-AccessUnitCallback = Callable[[bytes, int, "int | None", bool], None]
+AccessUnitCallback = Callable[[bytes, int, CaptureTime, bool], None]
 MetadataCallback = Callable[[str, int, "int | None"], None]
-
-
-def ntp_to_unix_ns(seconds: int, fraction: int) -> int:
-    """Convert a 64-bit NTP timestamp to Unix nanoseconds."""
-    if seconds < 0x8000_0000:  # NTP era 1 starts 2036-02-07 (RFC 4330 section 3)
-        seconds += 1 << 32
-    return (seconds - _NTP_UNIX_OFFSET) * 1_000_000_000 + ((fraction * 1_000_000_000) >> 32)
 
 
 class RtpPacket(NamedTuple):
@@ -33,13 +27,14 @@ class RtpPacket(NamedTuple):
     marker: bool
     sequence: int
     timestamp: int
+    ssrc: int
     capture_time_ns: int | None
     payload: memoryview
 
 
 def parse_rtp(packet: bytes) -> RtpPacket:
     """Parse one RTP packet, reading the Axis capture time from its header extension."""
-    b0, b1, sequence, timestamp = _unpack_header(packet)
+    b0, b1, sequence, timestamp, ssrc = _unpack_header(packet)
     offset = 12 + ((b0 & 0x0F) << 2)
     capture_time_ns = None
     if b0 & 0x10:
@@ -50,17 +45,7 @@ def parse_rtp(packet: bytes) -> RtpPacket:
     end = len(packet) - (packet[-1] if b0 & 0x20 else 0)
     if end < offset:
         raise ValueError("malformed RTP packet")
-    return RtpPacket(bool(b1 & 0x80), sequence, timestamp, capture_time_ns, memoryview(packet)[offset:end])
-
-
-def is_rtcp_bye(packet: bytes) -> bool:
-    """Whether a compound RTCP packet contains a BYE, which ends its RTP stream (RFC 3550 section 6.6)."""
-    offset = 0
-    while offset + 4 <= len(packet):
-        if packet[offset + 1] == 203:
-            return True
-        offset += 4 + (((packet[offset + 2] << 8) | packet[offset + 3]) << 2)
-    return False
+    return RtpPacket(bool(b1 & 0x80), sequence, timestamp, ssrc, capture_time_ns, memoryview(packet)[offset:end])
 
 
 def sdp_parameter_sets(codec: str, fmtp: dict[str, str]) -> bytes:
@@ -130,6 +115,8 @@ class AccessUnitAssembler:
     """
 
     def __init__(self, codec: str, parameter_sets: bytes, emit: AccessUnitCallback) -> None:
+        self.clock = VideoClock()
+        self._ssrc: int | None = None
         self._depay = _depay_h264 if codec == "h264" else _depay_h265
         self._emit = emit
         self._parts: list[bytes | memoryview] = [parameter_sets] if parameter_sets else []
@@ -140,8 +127,9 @@ class AccessUnitAssembler:
     def push(self, packet: bytes) -> None:
         """Add one RTP packet; emits each completed access unit."""
         rtp = parse_rtp(packet)
-        if self._timestamp is not None and rtp.timestamp != self._timestamp:
+        if self._timestamp is not None and (rtp.timestamp != self._timestamp or rtp.ssrc != self._ssrc):
             self._flush()
+        self._ssrc = rtp.ssrc
         self._timestamp = rtp.timestamp
         if rtp.capture_time_ns is not None:
             self._capture_time_ns = rtp.capture_time_ns
@@ -156,8 +144,8 @@ class AccessUnitAssembler:
         self._parts.clear()
         self._timestamp = self._capture_time_ns = None
         self._keyframe = False
-        if data and timestamp is not None:
-            self._emit(data, timestamp, capture_time_ns, keyframe)
+        if data and timestamp is not None and self._ssrc is not None:
+            self._emit(data, timestamp, self.clock.resolve(self._ssrc, timestamp, capture_time_ns), keyframe)
 
 
 class MetadataAssembler:

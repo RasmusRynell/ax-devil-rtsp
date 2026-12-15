@@ -63,9 +63,16 @@ or is not valid UTF-8 is dropped, not delivered partially.
 _Avoid_: Application data, event payload
 
 **Axis Capture Time**:
-The exact NTP seconds/fraction carried for a video unit by the Axis RTP header extension
-(`0xABAC`), converted to Unix nanoseconds. NTP seconds below 2^31 are taken to be in NTP
-era 1 (from 2036-02-07).
+Camera time in Unix nanoseconds. Metadata uses only its own `0xABAC` extension. For
+video see [source priority](README.md#matching-video-and-metadata). Estimates add a
+signed, wrapping 90 kHz RTP delta to an anchor from the same SSRC. Both elapsed receive
+time and absolute RTP distance must fit the source window. Estimates never renew it.
+An anchor that disagrees with a new reading by more than a second signals a clock
+step. Discard the old mapping rather than smoothing the jump. Host UTC only rejects
+sender reports more than 24 hours away. It never supplies a timestamp. Reordered
+frames may go backwards.
+NTP seconds with the high bit clear are indistinguishable from relative clocks here;
+reject them rather than interpreting uptime as a date after the 2036 rollover.
 _Avoid_: Latest RTP time, frame datetime
 
 **Session Ready**:

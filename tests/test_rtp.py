@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import struct
 
+import pytest
+
+from ax_devil_rtsp import CaptureTimeSource
+from ax_devil_rtsp.clock import CaptureTime, VideoClock, ntp_to_unix_ns, process_rtcp
 from ax_devil_rtsp.rtp import (
     START_CODE,
     AccessUnitAssembler,
     MetadataAssembler,
-    ntp_to_unix_ns,
     parse_rtp,
     sdp_parameter_sets,
 )
@@ -36,8 +39,8 @@ def fu_a(nal: bytes, *cuts: int) -> list[bytes]:
 
 def collect_units(
     codec: str, packets: list[bytes], parameter_sets: bytes = b""
-) -> list[tuple[bytes, int, int | None, bool]]:
-    units: list[tuple[bytes, int, int | None, bool]] = []
+) -> list[tuple[bytes, int, CaptureTime, bool]]:
+    units: list[tuple[bytes, int, CaptureTime, bool]] = []
     assembler = AccessUnitAssembler(codec, parameter_sets, lambda *unit: units.append(unit))
     for packet in packets:
         assembler.push(packet)
@@ -47,7 +50,65 @@ def collect_units(
 def test_ntp_to_unix_ns() -> None:
     assert ntp_to_unix_ns(2_208_988_800, 0) == 0
     assert ntp_to_unix_ns(2_208_988_801, 0x8000_0000) == 1_500_000_000
-    assert ntp_to_unix_ns(0, 0) == ((1 << 32) - 2_208_988_800) * 1_000_000_000  # 2036-02-07, NTP era 1
+    assert ntp_to_unix_ns(0, 0) is None
+    assert ntp_to_unix_ns(1234, 1) is None
+
+
+def test_clock_wrap_reordering_and_source_change() -> None:
+    clock = VideoClock()
+    clock.resolve(1, 0xFFFF_FFFF - 899, 1_000_000_000)
+    assert clock.resolve(1, 900, None) == (1_020_000_000, CaptureTimeSource.ABAC_RTP)
+    assert clock.resolve(1, 0, None) == (1_010_000_000, CaptureTimeSource.ABAC_RTP)
+    assert clock.resolve(1, (1 << 32) - 1800, None) == (990_000_000, CaptureTimeSource.ABAC_RTP)
+    assert clock.resolve(2, 0, None) == (None, None)
+    assert clock.resolve(1, 0, None) == (None, None)
+
+
+def test_anchors_expire_even_if_rtp_stalls(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0
+    monkeypatch.setattr("ax_devil_rtsp.clock.monotonic", lambda: now)
+    monkeypatch.setattr("ax_devil_rtsp.clock.time_ns", lambda: 1_000_000_000)
+    clock = VideoClock()
+    clock.sender_report(1, 2_208_988_801, 0, 0)
+    clock.resolve(1, 0, 100)
+    now = 11
+    assert clock.resolve(1, 0, None) == (1_000_000_000, CaptureTimeSource.RTCP_SR)
+    now = 31
+    assert clock.resolve(1, 0, None) == (None, None)
+
+
+def test_sender_clock_sanity_and_discontinuities(monkeypatch: pytest.MonkeyPatch) -> None:
+    second = 1_000_000_000
+    ntp = 2_208_988_800 + 1_800_000_000
+    host = 1_800_000_000 * second
+    monkeypatch.setattr("ax_devil_rtsp.clock.time_ns", lambda: host)
+    clock = VideoClock()
+    for offset in (-86_401, 86_401):
+        clock.sender_report(1, ntp + offset, 0, 0)
+        assert clock.resolve(1, 0, None) == (None, None)
+    clock.sender_report(1, ntp, 0, 0)
+    clock.resolve(1, 0, host)
+    clock.sender_report(1, ntp - 5, 0, 90_000)
+    assert clock.resolve(1, 90_000, None) == (host - 5 * second, CaptureTimeSource.RTCP_SR)
+    clock.resolve(1, 90_000, host - 5 * second)
+    clock.resolve(1, 180_000, host + 8 * second)
+    assert clock.resolve(1, 270_000, None) == (host + 9 * second, CaptureTimeSource.ABAC_RTP)
+    assert clock.resolve(1, 13 * 90_000, None) == (None, None)
+
+
+def test_bad_reports_and_rtp_jump_do_not_poison_future_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ax_devil_rtsp.clock.time_ns", lambda: 1_000_000_000)
+    clock = VideoClock()
+    clock.resolve(1, 0, None)
+    report = struct.pack("!BBHIIIIII", 0x80, 200, 6, 1, 2_208_988_801, 0, 0, 0, 0)
+    for invalid in (report[:-1], b"\x81" + report[1:], b"\x40" + report[1:]):
+        process_rtcp(invalid, clock)
+    clock.sender_report(2, 2_208_988_801, 0, 0)
+    assert clock.resolve(1, 0, None) == (None, None)
+    process_rtcp(report, clock)
+    clock.resolve(1, 0, 100)
+    assert clock.resolve(1, 31 * 90_000, None) == (None, None)
+    assert clock.resolve(1, 0, None) == (None, None)
 
 
 def test_parse_rtp_skips_csrcs_extension_and_padding() -> None:
@@ -69,8 +130,16 @@ def test_h264_access_units_from_stap_a_fu_a_and_single_nal_packets() -> None:
 
     units = collect_units("h264", packets)
 
-    assert units[0] == (START_CODE + SPS + START_CODE + PPS + START_CODE + IDR, 3000, 50_000_000_000, True)
-    assert units[1:] == [(START_CODE + SLICE, 6000, None, False), (START_CODE + SLICE, 9000, None, False)]
+    assert units[0] == (
+        START_CODE + SPS + START_CODE + PPS + START_CODE + IDR,
+        3000,
+        (50_000_000_000, CaptureTimeSource.ABAC),
+        True,
+    )
+    assert units[1:] == [
+        (START_CODE + SLICE, 6000, (50_033_333_333, CaptureTimeSource.ABAC_RTP), False),
+        (START_CODE + SLICE, 9000, (50_066_666_666, CaptureTimeSource.ABAC_RTP), False),
+    ]
 
 
 def test_sdp_parameter_sets_are_prepended_to_the_first_access_unit_only() -> None:
@@ -94,7 +163,7 @@ def test_h265_access_units_from_aggregation_and_fragmentation_packets() -> None:
 
     units = collect_units("hevc", packets)
 
-    assert units == [(b"".join(START_CODE + nal for nal in (vps, sps, pps, idr)), 0, None, True)]
+    assert units == [(b"".join(START_CODE + nal for nal in (vps, sps, pps, idr)), 0, (None, None), True)]
 
 
 def test_metadata_documents_are_reassembled_and_broken_ones_dropped() -> None:

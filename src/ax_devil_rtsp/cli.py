@@ -11,7 +11,7 @@ from typing import Any
 
 import click
 
-from . import __version__
+from . import CaptureTimeSource, __version__
 from .rtsp import StreamError
 from .session import SceneMetadata, StreamConfig, StreamSession, VideoOutput, VideoSample
 from .url import build_axis_rtsp_url
@@ -24,18 +24,16 @@ class _Stats:
 
     def __init__(self, print_xml: bool) -> None:
         self.print_xml = print_xml
-        self.frames = 0
-        self.frames_with_capture_time = 0
+        self.sources = dict.fromkeys([source.value for source in CaptureTimeSource] + ["none"], 0)
         self.documents = 0
         self.sync_ms: list[float] = []
         self.capture_times: deque[int] = deque(maxlen=90)
         self.latest_image: Any = None
 
     def on_video(self, sample: VideoSample[Any]) -> None:
-        self.frames += 1
+        self.sources[sample.capture_time_source.value if sample.capture_time_source else "none"] += 1
         self.latest_image = sample.data
         if sample.capture_time_ns is not None:
-            self.frames_with_capture_time += 1
             self.capture_times.append(sample.capture_time_ns)
 
     def on_metadata(self, document: SceneMetadata) -> None:
@@ -49,14 +47,18 @@ class _Stats:
 
     def report(self, seconds: float) -> str:
         parts = []
-        if self.frames:
-            coverage = 100 * self.frames_with_capture_time / self.frames
-            parts.append(f"video {self.frames / seconds:5.1f} fps, capture time {coverage:3.0f}%")
+        sources = self.sources
+        self.sources = dict.fromkeys(sources, 0)
+        frames = sum(sources.values())
+        if frames:
+            coverage = 100 * (frames - sources["none"]) / frames
+            counts = ", ".join(f"{name}={count}" for name, count in sources.items() if count)
+            parts.append(f"video {frames / seconds:5.1f} fps, capture time {coverage:3.0f}% ({counts})")
         if self.documents:
             parts.append(f"metadata {self.documents / seconds:5.1f} docs/s")
         if self.sync_ms:
             parts.append(f"metadata to nearest frame {median(self.sync_ms):.1f} ms")
-        self.frames = self.frames_with_capture_time = self.documents = 0
+        self.documents = 0
         self.sync_ms = []
         return " | ".join(parts) or "no data"
 

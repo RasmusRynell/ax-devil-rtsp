@@ -65,4 +65,4 @@ ax-devil-rtsp stream --url "rtsp://root:secret@192.168.1.90/axis-media/media.amp
 | `DESCRIBE failed with 400 Bad Request` with metadata on | The camera's `AnalyticsSceneDescription` producer is disabled for that channel |
 | `DESCRIBE was refused with 401` | Wrong or missing credentials |
 | `the stream has no scene metadata` | A `--url` without `analytics=polygon`; add it or use `--no-metadata` |
-| `capture time 0%` | The URL lacks `onvifreplayext=1`, or `--no-capture-time` was given |
+| `capture time 0%` | No usable video clock yet. Request `onvifreplayext=1` or wait for an RTCP sender report. |
