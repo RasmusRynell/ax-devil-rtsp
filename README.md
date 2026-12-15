@@ -112,10 +112,19 @@ decoding fails, `failure` is a `StreamError` whose message never contains creden
 
 ### Matching video and metadata
 
-With `onvifreplayext=1` in the URL (on by default in `build_axis_rtsp_url`), the camera sends the capture time of
-every video frame. `sample.capture_time_ns` holds it in Unix nanoseconds. A scene metadata document names the frame it
-describes in its `UtcTime` attribute; `document.utc_time_ns` returns it. On Axis cameras the two agree within about a
-millisecond, the precision of `UtcTime`. `ax-devil-rtsp stream` prints this distance every second.
+Compare `sample.capture_time_ns` with `document.utc_time_ns` (XML `UtcTime`), both in Unix nanoseconds.
+Check `sample.capture_time_source` before choosing a tolerance. Encoded and decoded video use the first available source:
+
+| `CaptureTimeSource` | Meaning |
+| --- | --- |
+| `ABAC` | Direct Axis `0xABAC` timestamp on this frame. Request with `onvifreplayext=1` (default). |
+| `ABAC_RTP` | Estimate from a direct timestamp within 10 seconds. |
+| `RTCP_SR` | Estimate from a video RTCP sender report within 30 seconds. Sender time can differ from capture time. |
+| `None` | No usable camera clock. `capture_time_ns` is also `None`. |
+
+`ax-devil-rtsp stream` reports source counts and the median distance to the nearest timed frame each second.
+`--no-capture-time` skips the extension request, not sender reports. Expect untimed frames before the first report.
+If reports never yield times, check that camera and host UTC are within 24 hours.
 
 ### URLs
 

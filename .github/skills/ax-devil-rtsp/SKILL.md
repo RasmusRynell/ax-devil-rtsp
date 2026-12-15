@@ -64,5 +64,5 @@ Load only the reference you need:
 - **Threads**: callbacks run on the session's receive thread. Keep them fast; hand data off yourself.
 - **Lifecycle**: `start()` blocks until PLAY succeeded and raises `StreamError` on failure; `stop()` never blocks;
   `with session:` does both. Sessions are one-shot.
-- **Sync**: `VideoSample.capture_time_ns` vs `SceneMetadata.utc_time_ns`, both Unix nanoseconds, agree within ~1 ms.
+- **Sync**: compare `VideoSample.capture_time_ns` with `SceneMetadata.utc_time_ns` in Unix ns. Check `capture_time_source` before assuming millisecond precision.
 - **Metadata 400 Bad Request** means the camera's `AnalyticsSceneDescription` producer is disabled for that channel.

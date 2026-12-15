@@ -67,7 +67,8 @@ callback slows its own session only. Delivered objects belong to the receiver.
 ```python
 VideoSample.data  # see VideoOutput; generic: VideoSample[NDArray[np.uint8]], VideoSample[bytes], ...
 VideoSample.rtp_timestamp  # 90 kHz RTP timestamp
-VideoSample.capture_time_ns  # Axis capture time, Unix ns, or None
+VideoSample.capture_time_ns  # direct or estimated camera time, Unix ns, or None
+VideoSample.capture_time_source  # CaptureTimeSource.ABAC, .ABAC_RTP, .RTCP_SR or None
 VideoSample.keyframe  # bool
 
 SceneMetadata.xml  # str, one complete document
@@ -88,7 +89,7 @@ build_axis_rtsp_url(
     port: int | None = None,    # default 554, or 80 / 443 when tunneling
     camera: int | str = 1,
     resolution: str | None = None,   # e.g. "1280x720"
-    capture_time: bool = True,       # onvifreplayext=1, needed for capture_time_ns
+    capture_time: bool = True,       # onvifreplayext=1, requests direct timestamps
     tunnel: "http" | "https" | None = None,  # tunnel RTSP through the web server, e.g. behind a firewall
 ) -> str
 ```

@@ -35,7 +35,9 @@ def encode_video(codec: str, count: int, size: int = 64) -> list[bytes]:
     encoder.width = encoder.height = size
     encoder.pix_fmt = "yuv420p"
     encoder.time_base = Fraction(1, 30)
-    encoder.options = {"tune": "zerolatency"} | ({} if codec == "h264" else {"x265-params": "log-level=none"})
+    encoder.options = {"tune": "zerolatency"}
+    if codec != "h264":
+        encoder.options["x265-params"] = "log-level=none"
     image = np.full((size, size, 3), FRAME_RGB, np.uint8)
     units: list[bytes] = []
     for index in range(count):

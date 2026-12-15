@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import logging
 import socket
+import struct
 import threading
 from collections.abc import Iterator
+from fractions import Fraction
 from typing import Any
 
 import av
@@ -14,6 +16,7 @@ import pytest
 from numpy.typing import NDArray
 
 from ax_devil_rtsp import (
+    CaptureTimeSource,
     SceneMetadata,
     StartCancelledError,
     StreamConfig,
@@ -30,8 +33,10 @@ from fake_camera import (
     FakeCamera,
     encode_video,
     metadata_packets,
+    rtp_packet,
     sdp,
     video_packets,
+    video_payloads,
 )
 
 FRAMES = 5
@@ -133,6 +138,64 @@ def test_video_outputs(interleaved_camera: FakeCamera, output: VideoOutput, chec
     assert [sample.keyframe for sample in received.video] == [True] + [False] * (FRAMES - 1)
     assert received.video[-1].rtp_timestamp == (FRAMES - 1) * 3000
     assert interleaved_camera.requests == ["DESCRIBE", "SETUP", "PLAY"]
+
+
+@pytest.mark.parametrize("output", [VideoOutput.ENCODED, VideoOutput.DECODED, VideoOutput.GRAY])
+def test_video_clock_priority_and_expiry(
+    h264_units: list[bytes], output: VideoOutput, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ax_devil_rtsp.clock.time_ns", lambda: SECOND)
+    rr = struct.pack("!BBHI", 0x80, 201, 1, 0x1234)
+    sr = struct.pack("!BBHIIIIII", 0x80, 200, 6, 0x1234, 2_208_988_801, 1 << 31, 0, 0, 0)
+    packets = [(1, rr + sr)]
+    for unit, seconds in zip(h264_units, (0, 1, 2, 12, 31), strict=True):
+        payloads = video_payloads("h264", unit)
+        for index, payload in enumerate(payloads):
+            marker = index == len(payloads) - 1
+            direct = 2 if marker and seconds == 1 else None
+            packets.append((0, rtp_packet(payload, len(packets), seconds * 90_000, marker, direct)))
+    received = Received(FRAMES)
+    run(FakeCamera(sdp("h264", metadata=False), packets), StreamConfig(video=output), received)
+    assert [(s.capture_time_ns, s.capture_time_source) for s in received.video] == [
+        (1_500_000_000, CaptureTimeSource.RTCP_SR),
+        (2 * SECOND, CaptureTimeSource.ABAC),
+        (3 * SECOND, CaptureTimeSource.ABAC_RTP),
+        (13_500_000_000, CaptureTimeSource.RTCP_SR),
+        (None, None),
+    ]
+
+
+def test_decoder_keeps_timing_with_reordered_frames() -> None:
+    encoder = av.CodecContext.create("libx264", "w")
+    assert isinstance(encoder, av.VideoCodecContext)
+    encoder.width = encoder.height = 64
+    encoder.pix_fmt = "yuv420p"
+    encoder.time_base = Fraction(1, 30)
+    encoder.options = {"x264-params": "b-adapt=0:bframes=2:scenecut=0"}
+    image = np.zeros((64, 64, 3), dtype=np.uint8)
+    units = []
+    for index in range(8):
+        frame = av.VideoFrame.from_ndarray(image, format="rgb24").reformat(format="yuv420p")
+        frame.pts = index
+        units.extend(encoder.encode(frame))
+    units.extend(encoder.encode(None))
+    assert units[1].pts == 3  # Decoded before frames 1 and 2, displayed after them.
+    packets: list[tuple[int, bytes]] = []
+    for unit in units:
+        assert unit.pts is not None
+        payloads = video_payloads("h264", bytes(unit))
+        for index, payload in enumerate(payloads):
+            marker = index == len(payloads) - 1
+            direct = 103 if marker and unit.pts == 3 else None
+            packets.append((0, rtp_packet(payload, len(packets), unit.pts * 90_000, marker, direct)))
+    received = Received(4)
+    run(FakeCamera(sdp("h264", metadata=False), packets), StreamConfig(video=VideoOutput.DECODED), received)
+    assert [(s.rtp_timestamp, s.capture_time_ns, s.capture_time_source) for s in received.video[:4]] == [
+        (0, None, None),
+        (90_000, 101 * SECOND, CaptureTimeSource.ABAC_RTP),
+        (180_000, 102 * SECOND, CaptureTimeSource.ABAC_RTP),
+        (270_000, 103 * SECOND, CaptureTimeSource.ABAC),
+    ]
 
 
 def test_encoded_access_units_decode_to_every_frame(h264_units: list[bytes]) -> None:

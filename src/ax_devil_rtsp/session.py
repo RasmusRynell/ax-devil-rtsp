@@ -17,7 +17,8 @@ import av
 from av.codec.hwaccel import HWAccel
 
 from ._errors import StreamError
-from .rtp import AccessUnitAssembler, MetadataAssembler, is_rtcp_bye, sdp_parameter_sets
+from .clock import CaptureTime, CaptureTimeSource, VideoClock, process_rtcp
+from .rtp import AccessUnitAssembler, MetadataAssembler, sdp_parameter_sets
 from .rtsp import RtspConnection
 
 if TYPE_CHECKING:
@@ -27,7 +28,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _CODECS = {"H264": "h264", "H265": "hevc"}
-_MAX_PENDING_CAPTURE_TIMES = 64
 _UTC_TIME = re.compile(r'UtcTime="(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z?"')
 
 VideoData = TypeVar("VideoData", bound="bytes | av.VideoFrame | NDArray[np.uint8]")
@@ -85,14 +85,16 @@ class VideoSample(Generic[VideoData]):
     Attributes:
         data: Annex-B `bytes`, an `av.VideoFrame` or a NumPy array; see `VideoOutput`. The receiver owns it.
         rtp_timestamp: The RTP timestamp (90 kHz clock) of the frame.
-        capture_time_ns: Axis capture time in Unix nanoseconds, or None when the camera did not send one.
+        capture_time_ns: Direct or estimated camera time in Unix nanoseconds, or None without a usable clock.
         keyframe: Whether the frame can be decoded without earlier frames.
+        capture_time_source: Origin of capture_time_ns, or None when unavailable.
     """
 
     data: VideoData
     rtp_timestamp: int
     capture_time_ns: int | None
     keyframe: bool
+    capture_time_source: CaptureTimeSource | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,9 +121,9 @@ class SceneMetadata:
         return seconds * 1_000_000_000 + int((match.group(2) or "").ljust(9, "0"))
 
 
-def _end_on_bye(stream: str, rtcp: bytes) -> None:
+def _on_rtcp(stream: str, clock: VideoClock | None, rtcp: bytes) -> None:
     # Axis sends BYE and keeps the connection open, for example when the image rotation changes.
-    if is_rtcp_bye(rtcp):
+    if process_rtcp(rtcp, clock):
         raise StreamError(f"the camera ended the {stream} stream (RTCP BYE)")
 
 
@@ -177,7 +179,6 @@ class StreamSession:
         self._on_failure = on_failure
         self._array_format = None if config.video in (None, VideoOutput.ENCODED, VideoOutput.DECODED) else config.video
         self._decoder: av.VideoCodecContext | None = None
-        self._capture_times: dict[int, int | None] = {}
         self._stopping = threading.Event()
         self._ready = threading.Event()
         self._playing = False
@@ -283,11 +284,12 @@ class StreamSession:
                 hwaccel = HWAccel(self.config.hwaccel) if self.config.hwaccel else None
                 decoder = cast(av.VideoCodecContext, av.CodecContext.create(codec, "r", hwaccel=hwaccel))
                 decoder.thread_type = "SLICE"  # frame threading adds a frame of latency per thread
+                decoder.copy_opaque = True  # keep timing with its frame through reordering and repeated PTS
                 self._decoder = decoder
             assembler = AccessUnitAssembler(codec, sdp_parameter_sets(codec, video.fmtp), self._on_access_unit)
             channel = connection.setup(video.control, 0)
             handlers[channel] = assembler.push
-            handlers[channel + 1] = partial(_end_on_bye, "video")
+            handlers[channel + 1] = partial(_on_rtcp, "video", assembler.clock)
             self.video_codec = codec
         if self.config.metadata:
             metadata = next((media for media in medias if media.kind == "application"), None)
@@ -295,7 +297,7 @@ class StreamSession:
                 raise StreamError("the stream has no scene metadata; Axis URLs need analytics=polygon")
             channel = connection.setup(metadata.control, 2)
             handlers[channel] = MetadataAssembler(self._on_document).push
-            handlers[channel + 1] = partial(_end_on_bye, "metadata")
+            handlers[channel + 1] = partial(_on_rtcp, "metadata", None)
         connection.play(aggregate_url)
         return handlers
 
@@ -327,15 +329,13 @@ class StreamSession:
                 self._connection.shutdown()
                 return
 
-    def _on_access_unit(self, data: bytes, rtp_timestamp: int, capture_time_ns: int | None, keyframe: bool) -> None:
+    def _on_access_unit(self, data: bytes, rtp_timestamp: int, capture: CaptureTime, keyframe: bool) -> None:
         if self._decoder is None:
-            self._deliver_video(VideoSample(data, rtp_timestamp, capture_time_ns, keyframe))
+            self._deliver_video(VideoSample(data, rtp_timestamp, capture.ns, keyframe, capture.source))
             return
-        self._capture_times[rtp_timestamp] = capture_time_ns
-        if len(self._capture_times) > _MAX_PENDING_CAPTURE_TIMES:
-            del self._capture_times[next(iter(self._capture_times))]
         packet = av.Packet(data)
         packet.pts = rtp_timestamp
+        packet.opaque = capture
         try:
             frames = self._decoder.decode(packet)
         except av.error.InvalidDataError as exc:
@@ -343,10 +343,13 @@ class StreamSession:
             return
         for frame in frames:
             pts = rtp_timestamp if frame.pts is None else frame.pts
+            timing = frame.opaque
+            if not isinstance(timing, CaptureTime):
+                timing = CaptureTime(None, None)
             output: Any = frame
             if self._array_format is not None:
                 output = frame.to_ndarray(format=self._array_format.value, threads=1)
-            self._deliver_video(VideoSample(output, pts, self._capture_times.pop(pts, None), frame.key_frame))
+            self._deliver_video(VideoSample(output, pts, timing.ns, frame.key_frame, timing.source))
 
     def _deliver_video(self, sample: VideoSample[Any]) -> None:
         assert self._on_video is not None
